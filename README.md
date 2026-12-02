@@ -22,14 +22,16 @@ Jest + supertest · class-validator · Swagger/OpenAPI · JWT with roles · GitH
 
 - **Correctness under concurrency.** Assignment runs in one transaction with `SELECT … FOR UPDATE` row
   locks, plus a **partial unique index** as a database-level backstop. A test fires 50 parallel requests
-  at one job and asserts **exactly one 201 and 49 clean 409s**. I also removed each safeguard to show
+  at one job and asserts **exactly one 201 and 49 clean 409s**. (The pool has 10 connections, so up to
+  10 transactions really overlap in the database.) I also removed each safeguard to show
   what breaks: [results](docs/postgres-notes.md#5-concurrency-what-each-safeguard-prevents-measured).
 - **Query tuning with evidence.** 200k seeded jobs, `EXPLAIN (ANALYZE, BUFFERS)` before and after a
   composite index and a partial index. The NEW-queue page went from **~1,900 buffers / 12–18 ms
   (full scan + sort) to 23 buffers / ~0.14 ms (index scan)**, reproduced on a fresh clone. The plans
   are saved in [`docs/explain/`](docs/explain/).
 - **Schema owned by migrations.** Hand-written SQL migrations, `synchronize` never enabled,
-  `CREATE INDEX CONCURRENTLY`, a drift check, and CI that migrates, reverts and re-migrates an empty database.
+  `CREATE INDEX CONCURRENTLY`, a drift check, and CI that migrates an empty database, then reverts the
+  latest migration and re-applies it.
 - **Auth with roles.** JWT access tokens, scrypt password hashing, and global guards that **fail closed**.
 
 ## Architecture
@@ -122,15 +124,17 @@ curl http://localhost:3000/health
 # {"status":"ok","checks":{"database":"up"},"uptimeSeconds":5}
 ```
 
-Create the first admin. The password comes from an environment variable, not a command-line flag,
-so it doesn't end up in shell history. Then log in:
+Create the first admin. The script reads the password from an environment variable, not a
+command-line flag. `read -s` asks for it without echoing it, so it isn't written to shell history
+either. Then log in:
 
 ```bash
-docker compose run --rm -e NEW_USER_PASSWORD='change-me-admin-1' api \
+read -rs NEW_USER_PASSWORD && export NEW_USER_PASSWORD   # type the password, press Enter
+docker compose run --rm -e NEW_USER_PASSWORD api \
   node dist/scripts/create-user.js --email admin@example.com --role admin
 
 curl -X POST http://localhost:3000/auth/login -H 'Content-Type: application/json' \
-  -d '{"email":"admin@example.com","password":"change-me-admin-1"}'
+  -d "{\"email\":\"admin@example.com\",\"password\":\"$NEW_USER_PASSWORD\"}"
 # {"accessToken":"eyJ...","tokenType":"Bearer","expiresIn":900}
 ```
 
@@ -153,7 +157,7 @@ npm run start:dev
 | `npm test` | 53 unit tests (services, guards, hashing, env, pipes). No database needed. |
 | `npm run test:e2e` | 17 e2e tests against a real Postgres. Creates `<DB_NAME>_test`, recreates the schema from the real migrations, and **refuses** to run against a database whose name doesn't end in `_test`. Needs `docker compose up -d postgres`. |
 | `npm run lint` / `npm run typecheck` | ESLint with type-aware rules / `tsc --noEmit` |
-| `npm run migration:check` | Fails if the entities and the migrated schema disagree |
+| `npm run migration:check` | Fails if the entities and the migrated schema disagree. The two `DESC` indexes on `jobs` are excluded, because TypeORM can't describe them. |
 
 The concurrency suite ([`test/concurrency.e2e-spec.ts`](test/concurrency.e2e-spec.ts)):
 - 50 parallel assigns of one job → exactly one `201`, 49 × `409 "Job N is already ASSIGNED"`
@@ -164,7 +168,8 @@ Each test re-checks the invariant in SQL, not only the HTTP status codes.
 
 **CI** ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) has three jobs:
 - quality: lint, typecheck, build, unit tests
-- database (Postgres 16 service): migrate an empty database, drift check, revert and re-apply, e2e tests
+- database (Postgres 16 service): migrate an empty database, drift check, revert the latest migration
+  and re-apply it, e2e tests
 - docker: the image builds
 
 **Query tuning:** `npm run seed:jobs -- --count 200000`, then `bash docs/explain/run-explain.sh <label>`.
@@ -188,7 +193,8 @@ Each test re-checks the invariant in SQL, not only the HTTP status codes.
 | `POST /jobs/:id/assign` | planner | `{ workstationId }` → 201 assignment. 404 if the job or workstation is unknown. 409 if the job is not NEW, or the workstation is inactive or full. |
 | `POST /jobs/:id/complete` | operator | 200. 409 if the job is not ASSIGNED. |
 
-Errors use one shape: `{ statusCode, error, message }`. Database errors never leak SQL.
+Client errors (4xx) use Nest's shape `{ statusCode, error, message }`; for validation errors
+`message` is an array. Unexpected errors return a generic 500, and database errors never leak SQL.
 
 ## Design decisions and trade-offs
 
@@ -199,7 +205,8 @@ Errors use one shape: `{ statusCode, error, message }`. Database errors never le
 - The workstation lock serializes the capacity check. Capacity is a rule across *many* rows (a count),
   which no constraint can express. Without the lock, transactions see the same count and all insert
   (write skew). Removing it in a test put **10 jobs on a capacity-3 workstation**.
-- Locks are always taken in the order job → workstation, so deadlocks can't happen.
+- Locks are always taken in the order job → workstation, so these transactions can't deadlock with each
+  other. A deadlock (`40P01`) is still mapped to a retryable 409 as a safety net.
 - `lock_timeout = 5s` turns a stuck lock into a fast "busy, retry" 409, not an endless wait holding a
   pool connection.
 - *Rejected:* `SERIALIZABLE` with retries (correct, but every caller needs retry loops and contention
@@ -208,7 +215,8 @@ Errors use one shape: `{ statusCode, error, message }`. Database errors never le
 
 **Why a partial unique index:** `UNIQUE (job_id) WHERE completed_at IS NULL`.
 - It allows **one active assignment per job but unlimited history**. A plain `UNIQUE (job_id)` would
-  forbid ever reassigning a job.
+  allow only one assignment row per job, ever. The API has no reassign today (DONE is final), but the
+  schema doesn't rule one out.
 - It's a **backstop that doesn't depend on application code.** With the job lock removed, it still
   limited the result to one active assignment. With both removed, a job ended up with 10.
 - The lock gives a good error message; the index guarantees correctness.
@@ -247,6 +255,12 @@ even if it bypasses the API.
 - Access tokens only: no refresh tokens, no revocation. A changed role or a deactivated user takes
   effect when the token expires (15 minutes by default).
 - No rate limiting or lockout on `POST /auth/login`.
+- The app connects as the database owner created by the Postgres image (a superuser), with no TLS.
+  Production would use a least-privilege app role and keep DDL rights for migrations only.
+- `JWT_SECRET` is only checked for length, so the placeholder in `.env.example` would pass. Secrets
+  come from `.env`; production would use a secrets manager or mounted secret files.
+- CI has no security scanning (dependency audit, CodeQL, image scan).
+- `GET /jobs` without a `status` filter has no matching index, so it scans and sorts the table.
 - Offset pagination, and an exact `total` that costs a `COUNT` on every list request.
 - Operators can complete any assigned job. There's no link between operators and workstations.
 - One role per user. No soft delete or archiving of jobs.
